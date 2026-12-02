@@ -201,6 +201,14 @@ static TS_COLD void ts_parser__log_tree(TSParser *self, Subtree tree) {
   fputs("\n", self->dot_graph_file);
 }
 
+// Whether `tree` is a node that matches nothing. Only a rule with `eof()` matches nothing, at the
+// end of input, where the parser derives it again.
+static inline bool ts_parser__is_empty_node(const TSParser *self, Subtree tree) {
+  if (ts_subtree_child_count(tree) > 0) return false;
+  TSSymbol symbol = ts_subtree_symbol(tree);
+  return symbol >= self->language->token_count && symbol < self->language->symbol_count;
+}
+
 static bool ts_parser__breakdown_top_of_stack(
   TSParser *self,
   StackVersion version
@@ -221,6 +229,9 @@ static bool ts_parser__breakdown_top_of_stack(
 
       for (uint32_t j = 0, n = ts_subtree_child_count(parent); j < n; j++) {
         Subtree child = ts_subtree_children(parent)[j];
+        // An empty node is at the end of input, and so is everything after it. Pushed, it would end
+        // the breakdown before the child that the next token may continue.
+        if (ts_parser__is_empty_node(self, child)) break;
         pending = ts_subtree_child_count(child) > 0;
 
         if (ts_subtree_is_error(child)) {
@@ -868,6 +879,16 @@ static Subtree ts_parser__reuse_node(
     }
 
     TSSymbol leaf_symbol = ts_subtree_leaf_symbol(result);
+
+    // A node that matches nothing has no first token, only itself, and so does a node that starts
+    // with one. Only a rule with `eof()` matches nothing, at the end of input, where the parser
+    // derives it again, so skip it.
+    if (leaf_symbol >= self->language->token_count && leaf_symbol < self->language->symbol_count) {
+      LOG("cant_reuse_empty_node tree:%s", TREE_NAME(result));
+      reusable_node_advance(&self->reusable_node);
+      continue;
+    }
+
     ts_language_table_entry(self->language, *state, leaf_symbol, table_entry);
     if (!ts_parser__can_reuse_first_leaf(self, *state, result, table_entry)) {
       LOG(
@@ -931,11 +952,11 @@ static bool ts_parser__select_tree(TSParser *self, Subtree left, Subtree right) 
   int32_t comparison = ts_subtree_compare(left, right, &self->tree_pool);
   switch (comparison) {
     case -1:
-      LOG("select_earlier symbol:%s, over_symbol:%s", TREE_NAME(left), TREE_NAME(right));
+      LOG("select_existing_earlier symbol:%s, over_symbol:%s", TREE_NAME(left), TREE_NAME(right));
       return false;
       break;
     case 1:
-      LOG("select_earlier symbol:%s, over_symbol:%s", TREE_NAME(right), TREE_NAME(left));
+      LOG("select_new_earlier symbol:%s, over_symbol:%s", TREE_NAME(right), TREE_NAME(left));
       return true;
     default:
       LOG("select_existing symbol:%s, over_symbol:%s", TREE_NAME(left), TREE_NAME(right));
@@ -1004,6 +1025,8 @@ static StackVersion ts_parser__reduce(
   bool end_of_non_terminal_extra
 ) {
   uint32_t initial_version_count = ts_stack_version_count(self->stack);
+  // A tree that a version already finished competes with the versions left until they finish.
+  bool has_competitors = initial_version_count > 1 || self->finished_tree.ptr;
 
   // Pop the given number of nodes from the given version of the parse stack.
   // If stack versions have previously merged, then there may be more than one
@@ -1083,7 +1106,7 @@ static StackVersion ts_parser__reduce(
     if (end_of_non_terminal_extra && next_state == state) {
       parent.ptr->extra = true;
     }
-    if (is_fragile || pop.size > 1 || initial_version_count > 1) {
+    if (is_fragile || pop.size > 1 || has_competitors) {
       parent.ptr->fragile_left = true;
       parent.ptr->fragile_right = true;
       parent.ptr->parse_state = TS_TREE_STATE_NONE;

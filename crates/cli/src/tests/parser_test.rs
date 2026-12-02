@@ -760,6 +760,57 @@ fn test_parsing_after_failed_external_scan_that_depends_on_column() {
 }
 
 #[test]
+fn test_parsing_after_failed_external_scan_without_internal_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("no_internal_tokens"))
+        .unwrap();
+
+    // The grammar has no internal tokens, so the internal lexer only runs where the external
+    // scanner finds nothing.
+    let tree = parser.parse("ab", None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (a) (b))");
+
+    let code = "axb";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (a) (ERROR (UNEXPECTED 'x')) (b))"
+    );
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
+fn test_parsing_extras_before_eof_without_internal_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("no_internal_tokens_with_extras"))
+        .unwrap();
+
+    // The scanner skips the trailing newline, finds nothing after it, and returns false, so the
+    // internal lexer has to skip the newline itself before the end of input.
+    let code = "a b\n";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (a) (b))");
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
+fn test_parsing_extras_before_eof_with_only_immediate_tokens() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("immediate_tokens_only"))
+        .unwrap();
+
+    // Extras can't precede an immediate token, so the end of input is the only thing that
+    // brings them into the lexer.
+    let code = "xx\n";
+    let tree = parser.parse(code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (x) (x))");
+    assert_eq!(tree.root_node().end_byte(), code.len());
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_non_terminal_extra() {
     let mut parser = Parser::new();
     parser
@@ -854,6 +905,246 @@ fn test_parsing_after_editing_text_before_a_missing_token() {
         "(source_file (tagged (identifier)))"
     );
     assert_eq!(tree.root_node().to_sexp(), fresh.root_node().to_sexp());
+}
+
+#[test]
+fn test_parsing_after_editing_text_before_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // At the end of input `_eol` matches nothing, so the tree has an empty `_eol` after `a`.
+    let mut code = b"CMD a".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 4,
+            deleted_length: 1,
+            inserted_text: b"b".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_editing_text_after_an_empty_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("eof_empty_node"))
+        .unwrap();
+
+    // The `command` ends with an empty `_eol`. Typing after the spaces leaves it unchanged, so the
+    // reparse reuses it, then has to break it down again for the argument.
+    let mut code = b"CMD   ".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), "(source_file (command))");
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"a".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (command (argument)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_moving_a_token_into_a_repetition_and_back() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("reused_token_in_repetition"))
+        .unwrap();
+
+    let mut code = b"run --opt $a b c".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+
+    // `x` becomes the value, so the `$` that started it is now in `fragment`, where the reparse
+    // reuses it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 0,
+            inserted_text: b" x y".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word) (word) (word)))"
+    );
+
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 9,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (value (word)) (fragment (word) (word)))"
+    );
+}
+
+#[test]
+fn test_parsing_after_editing_text_before_an_ambiguous_repetition() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguous_repetition_end"))
+        .unwrap();
+
+    // The comment can end the second command, or be the last item of its fragment.
+    let mut code = b"run a\nrun m n o \\\n  r # x\n\nrun z\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file (command (fragment (word))) ",
+        "(command (fragment (word) (word) (word) (line_continuation) (word)) (comment)) ",
+        "(command (fragment (word))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // The reparse reuses the second fragment's repetition, which the first parse regrouped.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 5,
+            deleted_length: 0,
+            inserted_text: b"w".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
+fn test_parsing_after_undoing_an_error_before_an_ambiguous_node() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("ambiguity_after_error"))
+        .unwrap();
+
+    let mut code = b"RUN \"$y\"\nRUN a3\n".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = concat!(
+        "(source_file ",
+        "(command (string (double_quoted_string (expansion (variable))))) ",
+        "(command (string (unquoted_string))))"
+    );
+    assert_eq!(tree.root_node().to_sexp(), expected);
+
+    // Without its variable, the `$` is an error, and the reparse keeps the tree that splits `a3`.
+    // That tree's last command was reduced after the other tree finished, so undoing the edit must
+    // not reuse it.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 0,
+            inserted_text: b"\nRUN".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 6,
+            deleted_length: 4,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+}
+
+#[test]
+fn test_parsing_after_moving_a_comment_out_of_a_string() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("separators_lexed_as_content"))
+        .unwrap();
+
+    let mut code = b"a\n  # c\nb".to_vec();
+    let mut tree = parser.parse(&code, None).unwrap();
+    let expected = "(source_file (word) (comment) (word))";
+    let comment_range = Range {
+        start_byte: 4,
+        end_byte: 7,
+        start_point: Point::new(1, 2),
+        end_point: Point::new(1, 5),
+    };
+    assert_eq!(tree.root_node().to_sexp(), expected);
+    assert_eq!(
+        tree.root_node().named_child(1).unwrap().range(),
+        comment_range
+    );
+
+    // Inside the string, the comment is lexed with the whitespace before it, so deleting the quote
+    // must not reuse it at the top level, where that whitespace is skipped.
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 0,
+            deleted_length: 0,
+            inserted_text: b"'".to_vec(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    perform_edit(
+        &mut tree,
+        &mut code,
+        &Edit {
+            position: 0,
+            deleted_length: 1,
+            inserted_text: Vec::new(),
+        },
+    )
+    .unwrap();
+    tree = parser.parse(&code, Some(&tree)).unwrap();
+    assert_eq!(tree.root_node().to_sexp(), expected);
+    assert_eq!(
+        tree.root_node().named_child(1).unwrap().range(),
+        comment_range
+    );
 }
 
 #[test]
@@ -2196,13 +2487,16 @@ fn test_parsing_with_scanner_logging() {
         .set_language(&get_test_fixture_language("external_tokens"))
         .unwrap();
 
-    let mut found = false;
-    // SAFETY: the logger borrows `found` and is only invoked during the `parse`
-    // call below, while `found` is in scope.
+    let mut messages = Vec::new();
+    // SAFETY: the logger borrows `messages` and is only invoked during the
+    // `parse` call below, while `messages` is in scope.
     unsafe {
         parser.set_logger_unchecked(Some(Box::new(|log_type, message| {
-            if log_type == LogType::Lex && message == "Found a percent string" {
-                found = true;
+            if log_type == LogType::Lex
+                && (message.starts_with("Found a percent string")
+                    || message.starts_with("Lengths:"))
+            {
+                messages.push(message.to_owned());
             }
         })));
     }
@@ -2210,7 +2504,13 @@ fn test_parsing_with_scanner_logging() {
     let source_code = "x + %(sup (external) scanner?)";
 
     parser.parse(source_code, None).unwrap();
-    assert!(found);
+    assert_eq!(
+        messages,
+        [
+            "Found a percent string delimited by '(' and ')'",
+            "Lengths: -1 2 -3 -17179869184 5, widths: [7   ] [ab]",
+        ]
+    );
 }
 
 #[test]
