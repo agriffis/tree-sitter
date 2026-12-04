@@ -11,7 +11,9 @@ use std::{
 use tree_sitter::{
     Decode, IncludedRangesError, InputEdit, LogType, ParseOptions, ParseState, Parser, Point, Range,
 };
-use tree_sitter_generate::load_grammar_file;
+use tree_sitter_generate::{
+    ExtractTokensError, GenerateError, PrepareGrammarError, load_grammar_file,
+};
 use tree_sitter_proc_macro::retry;
 
 use super::helpers::{
@@ -2723,126 +2725,25 @@ fn test_decode_utf24le() {
 
 #[test]
 fn test_grammars_that_should_not_compile() {
-    assert!(
-        generate_parser(
-            r#"
+    match generate_parser(
+        r#"
         {
             "name": "issue_1111",
             "rules": {
                 "source_file": { "type": "STRING", "value": "" }
-            },
+            }
         }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1271",
-            "rules": {
-                "source_file": { "type": "SYMBOL", "name": "identifier" },
-                "identifier": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "PATTERN", "value": "a" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_1",
-            "rules": {
-                "source_file": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "STRING", "value": "c" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_2",
-            "rules": {
-                "source_file": {
-                    "type": "TOKEN",
-                    "content": {
-                        "type": "CHOICE",
-                        "members": [
-                            { "type": "STRING", "value": "e" },
-                            { "type": "BLANK" }
-                        ]
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_3",
-            "rules": {
-                "source_file": {
-                    "type": "IMMEDIATE_TOKEN",
-                    "content": {
-                        "type": "REPEAT",
-                        "content": { "type": "STRING", "value": "p" }
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
-
-    assert!(
-        generate_parser(
-            r#"
-        {
-            "name": "issue_1156_expl_4",
-            "rules": {
-                "source_file": {
-                    "type": "IMMEDIATE_TOKEN",
-                    "content": {
-                        "type": "CHOICE",
-                        "members": [
-                            { "type": "STRING", "value": "r" },
-                            { "type": "BLANK" }
-                        ]
-                    }
-                }
-            },
-        }
-        "#
-        )
-        .is_err()
-    );
+        "#,
+    ) {
+        Err(GenerateError::Prepare(error)) => assert_eq!(
+            error,
+            PrepareGrammarError::ExtractTokens(ExtractTokensError::EmptyString(
+                "source_file".into()
+            ))
+        ),
+        Err(error) => panic!("unexpected error: {error}"),
+        Ok(_) => panic!("generated a parser"),
+    }
 }
 
 const fn simple_range(start: usize, end: usize) -> Range {
@@ -2935,6 +2836,131 @@ fn test_error_recovery_checks_versions_after_failed_missing_token_reduction() {
         .unwrap();
 
     assert_eq!(tree.root_node().end_byte(), input.len());
+}
+
+#[test]
+fn test_error_recovery_with_tokens_that_match_the_empty_string() {
+    // Each grammar's only token can match the empty string, but nothing in the input.
+    for (grammar_json, input) in [
+        (
+            r#"
+            {
+                "name": "issue_1271",
+                "rules": {
+                    "source_file": { "type": "SYMBOL", "name": "identifier" },
+                    "identifier": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "PATTERN", "value": "a" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "b",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_1",
+                "rules": {
+                    "source_file": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "STRING", "value": "c" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_2",
+                "rules": {
+                    "source_file": {
+                        "type": "TOKEN",
+                        "content": {
+                            "type": "CHOICE",
+                            "members": [
+                                { "type": "STRING", "value": "e" },
+                                { "type": "BLANK" }
+                            ]
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_3",
+                "rules": {
+                    "source_file": {
+                        "type": "IMMEDIATE_TOKEN",
+                        "content": {
+                            "type": "REPEAT",
+                            "content": { "type": "STRING", "value": "p" }
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+        (
+            r#"
+            {
+                "name": "issue_1156_expl_4",
+                "rules": {
+                    "source_file": {
+                        "type": "IMMEDIATE_TOKEN",
+                        "content": {
+                            "type": "CHOICE",
+                            "members": [
+                                { "type": "STRING", "value": "r" },
+                                { "type": "BLANK" }
+                            ]
+                        }
+                    }
+                }
+            }
+            "#,
+            "x",
+        ),
+    ] {
+        let (parser_name, parser_code) = generate_parser(grammar_json).unwrap();
+        let mut parser = Parser::new();
+        parser
+            .set_language(&get_test_language(&parser_name, &parser_code, None))
+            .unwrap();
+
+        let mut progress_checks = 0;
+        let tree = parser
+            .parse_with_options(
+                &mut |offset, _| &input.as_bytes()[offset..],
+                None,
+                Some(ParseOptions::new().progress_callback(&mut |_| {
+                    progress_checks += 1;
+                    if progress_checks > 100 {
+                        // error recovery should skip the input rather than the empty token
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })),
+            )
+            .unwrap_or_else(|| panic!("{parser_name}: error recovery didn't finish"));
+        let root = tree.root_node();
+        assert_eq!(root.end_byte(), input.len(), "{parser_name}");
+        assert!(root.has_error(), "{parser_name}");
+    }
 }
 
 #[test]

@@ -5,6 +5,7 @@ use super::{
     rules::{Symbol, TokenSet},
 };
 use crate::{
+    nfa::NfaState,
     node_types::ChildType,
     rules::{
         Alias, AliasMap, Associativity, ExternalTokenIndex, NonTerminalIndex, Precedence, RuleId,
@@ -411,6 +412,53 @@ impl LexicalGrammar {
             .last()
             .map_or(0, |v| v.start_state.index() + 1);
         (first_eof_state..=self.eof_start_state.index()).contains(&state_id.index())
+    }
+
+    /// Whether a token can match the empty string, which is equivalent to its NFA reaching an
+    /// accept state without consuming a character. `reached` is scratch space.
+    pub fn token_matches_empty(&self, index: usize, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(self.variables[index].start_state, reached, |state| {
+            matches!(state, NfaState::Accept { .. })
+        })
+    }
+
+    /// Whether the lexer can skip a separator from `start`, which is equivalent to the NFA reaching
+    /// a separator's advance state without consuming a character. `reached` is scratch space.
+    pub fn can_skip_separators(&self, start: NfaStateId, reached: &mut Vec<NfaStateId>) -> bool {
+        self.reaches_without_consuming(start, reached, |state| {
+            matches!(state, NfaState::Advance { is_sep: true, .. })
+        })
+    }
+
+    /// Whether the NFA reaches a state that satisfies `found` from `start` without consuming a
+    /// character. `reached` is scratch space.
+    fn reaches_without_consuming(
+        &self,
+        start: NfaStateId,
+        reached: &mut Vec<NfaStateId>,
+        found: impl Fn(&NfaState) -> bool,
+    ) -> bool {
+        reached.clear();
+        reached.push(start);
+        let mut i = 0;
+        while let Some(&id) = reached.get(i) {
+            let state = &self.nfa.states[id.index()];
+            if found(state) {
+                return true;
+            }
+            match state {
+                NfaState::Split(left, right) => {
+                    for next in [left, right] {
+                        if !reached.contains(next) {
+                            reached.push(*next);
+                        }
+                    }
+                }
+                NfaState::Advance { .. } | NfaState::Accept { .. } | NfaState::EndOfInput => {}
+            }
+            i += 1;
+        }
+        false
     }
 }
 
