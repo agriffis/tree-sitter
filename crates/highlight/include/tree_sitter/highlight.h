@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <tree_sitter/api.h>
 
 typedef enum {
   TSHighlightOk,
@@ -15,6 +16,7 @@ typedef enum {
   TSHighlightInvalidUtf8,
   TSHighlightInvalidRegex,
   TSHighlightInvalidQuery,
+  TSHighlightInvalidLanguageName,
 } TSHighlightError;
 
 typedef struct TSHighlighter TSHighlighter;
@@ -55,6 +57,28 @@ TSHighlightError ts_highlighter_add_language(
 // Compute syntax highlighting for a given document. You must first
 // create a `TSHighlightBuffer` to hold the output.
 TSHighlightError ts_highlighter_highlight(
+  const TSHighlighter *self,
+  const char *scope_name,
+  const char *source_code,
+  uint32_t source_code_len,
+  TSHighlightBuffer *output,
+  const size_t *cancellation_flag
+);
+
+// Like `ts_highlighter_highlight`, but for UTF-16LE source code.
+// `source_code_len` is in bytes. The HTML output is UTF-8.
+TSHighlightError ts_highlighter_highlight_utf16_le(
+  const TSHighlighter *self,
+  const char *scope_name,
+  const char *source_code,
+  uint32_t source_code_len,
+  TSHighlightBuffer *output,
+  const size_t *cancellation_flag
+);
+
+// Like `ts_highlighter_highlight`, but for UTF-16BE source code.
+// `source_code_len` is in bytes. The HTML output is UTF-8.
+TSHighlightError ts_highlighter_highlight_utf16_be(
   const TSHighlighter *self,
   const char *scope_name,
   const char *source_code,

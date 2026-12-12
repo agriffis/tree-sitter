@@ -14,13 +14,15 @@ use clap::ValueEnum;
 use log::{info, warn};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
-use tree_sitter::ffi::{self, TSInputEncoding};
-use tree_sitter_highlight::{HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer};
+use tree_sitter_highlight::{
+    Encoded, Encoding, HighlightConfiguration, HighlightEvent, Highlighter, HtmlRenderer,
+};
 use tree_sitter_loader::Loader;
 
 pub const HTML_HEAD_HEADER: &str = "
 <!doctype HTML>
 <head>
+  <meta charset=\"utf-8\">
   <title>Tree-sitter Highlighting</title>
   <style>
     body {
@@ -403,7 +405,7 @@ pub struct HighlightOptions {
     pub quiet: bool,
     pub print_time: bool,
     pub cancellation_flag: Arc<AtomicUsize>,
-    pub encoding: Option<TSInputEncoding>,
+    pub encoding: Option<Encoding>,
 }
 
 pub fn highlight(
@@ -458,24 +460,25 @@ pub fn highlight(
     let encoding = match opts.encoding {
         None if source.len() >= 2 => {
             if is_utf16_le_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16LE)
+                Encoding::Utf16Le
             } else if is_utf16_be_bom(&source[0..2]) {
-                Some(ffi::TSInputEncodingUTF16BE)
+                Encoding::Utf16Be
             } else {
-                None
+                Encoding::Utf8
             }
         }
-        _ => opts.encoding,
+        _ => opts.encoding.unwrap_or_default(),
     };
 
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
     let time = Instant::now();
     let mut highlighter = Highlighter::new();
+    let text = Encoded(&source, encoding);
     let events = highlighter.highlight(
         config,
-        &source,
-        encoding,
+        text,
+        None,
         Some(&opts.cancellation_flag),
         |string| loader.highlight_config_for_injection_string(string),
     )?;
@@ -507,7 +510,7 @@ pub fn highlight(
         }
 
         let mut renderer = HtmlRenderer::new();
-        renderer.render(events, &source, &move |highlight, output| {
+        renderer.render(events, text, &move |highlight, output| {
             if style == HtmlStyling::Inline {
                 output.extend(b"style='");
                 output.extend(
@@ -567,7 +570,7 @@ pub fn highlight(
                 HighlightEvent::Source { start, end } => {
                     let style = style_stack.last().unwrap();
                     write!(&mut stdout, "{style}").unwrap();
-                    stdout.write_all(&source[start..end])?;
+                    write_utf8(&mut stdout, &source[start..end], encoding)?;
                     write!(&mut stdout, "{style:#}").unwrap();
                 }
             }
@@ -579,6 +582,20 @@ pub fn highlight(
     }
 
     Ok(())
+}
+
+/// Writes `bytes` as UTF-8, decoding them first if they are UTF-16.
+fn write_utf8(out: &mut impl io::Write, bytes: &[u8], encoding: Encoding) -> io::Result<()> {
+    let from_bytes: fn([u8; 2]) -> u16 = match encoding {
+        Encoding::Utf8 => return out.write_all(bytes),
+        Encoding::Utf16Le => u16::from_le_bytes,
+        Encoding::Utf16Be => u16::from_be_bytes,
+    };
+    let code_units = bytes.as_chunks::<2>().0.iter().copied().map(from_bytes);
+    let text = char::decode_utf16(code_units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect::<String>();
+    out.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -629,6 +646,22 @@ mod tests {
             unsafe { env::set_var("COLORTERM", environment_variable) };
         } else {
             unsafe { env::remove_var("COLORTERM") };
+        }
+    }
+
+    #[test]
+    fn test_write_utf8_decodes_utf16() {
+        let text = "a ü 😀\n";
+        let utf16_le: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for (bytes, encoding) in [
+            (text.as_bytes(), Encoding::Utf8),
+            (&utf16_le[..], Encoding::Utf16Le),
+            (&utf16_be[..], Encoding::Utf16Be),
+        ] {
+            let mut output = Vec::new();
+            write_utf8(&mut output, bytes, encoding).unwrap();
+            assert_eq!(output, text.as_bytes());
         }
     }
 }
