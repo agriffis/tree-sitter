@@ -495,6 +495,45 @@ fn test_tree_cursor_previous_sibling_descendant_index() {
 }
 
 #[test]
+fn test_tree_cursor_previous_sibling_over_extra() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("c")).unwrap();
+    let tree = parser.parse("int w = x /* c */ + y;", None).unwrap();
+    let binary = tree
+        .root_node()
+        .named_descendant_for_byte_range(8, 21)
+        .unwrap();
+    assert_eq!(binary.kind(), "binary_expression");
+
+    let mut cursor = binary.walk();
+    assert!(cursor.goto_last_child());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("identifier", Some("right"))
+    );
+    assert!(cursor.goto_previous_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("+", Some("operator"))
+    );
+    assert!(cursor.goto_previous_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("comment", None)
+    );
+    assert!(cursor.goto_next_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("+", Some("operator"))
+    );
+    assert!(cursor.goto_next_sibling());
+    assert_eq!(
+        (cursor.node().kind(), cursor.field_name()),
+        ("identifier", Some("right"))
+    );
+}
+
+#[test]
 fn test_tree_cursor_fields() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("javascript")).unwrap();
@@ -640,6 +679,28 @@ fn test_tree_cursor_child_for_point() {
 }
 
 #[test]
+fn test_tree_cursor_child_for_byte_past_hidden_child() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("python")).unwrap();
+    let tree = parser.parse(r#"x = "\nab\n""#, None).unwrap();
+    let content = tree
+        .root_node()
+        .named_descendant_for_byte_range(5, 11)
+        .unwrap();
+    assert_eq!(content.kind(), "string_content");
+
+    // Byte 8 is in `ab`, which is not a node, so the first child that contains or starts after it
+    // is the second escape sequence. `ab` and the first escape sequence sit in a hidden repetition
+    // that ends after byte 8, which the search has to back out of.
+    let mut cursor = content.walk();
+    assert_eq!(cursor.goto_first_child_for_byte(8), Some(1));
+    assert_eq!(
+        (cursor.node().kind(), cursor.node().byte_range()),
+        ("escape_sequence", 9..11)
+    );
+}
+
+#[test]
 fn test_tree_node_equality() {
     let mut parser = Parser::new();
     parser.set_language(&get_language("rust")).unwrap();
@@ -756,6 +817,40 @@ fn test_get_changed_ranges() {
         let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &inverse_edit1);
         assert_eq!(ranges, vec![range_of(&source_code, "null")]);
     }
+}
+
+#[test]
+fn test_get_changed_ranges_with_extra_before_aliased_child() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+    let mut source_code = b"({n'n was already und:\nr}".to_vec();
+    let mut tree = parser.parse(&source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier) (string_fragment)) (shorthand_property_identifier))))"
+    );
+
+    // The inner ERROR is an extra, followed by an aliased child that the edit turns into a pair.
+    // An extra has no alias, so the bytes before the edit keep their nodes.
+    let edit = Edit {
+        position: index_of(&source_code, "n was"),
+        deleted_length: "n was already un".len(),
+        inserted_text: Vec::new(),
+    };
+    let ranges = get_changed_ranges(&mut parser, &mut tree, &mut source_code, &edit);
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (ERROR (object (ERROR (identifier)) (pair key: (property_identifier) value: (identifier)))))"
+    );
+    assert_eq!(
+        ranges,
+        vec![Range {
+            start_byte: 4,
+            end_byte: 8,
+            start_point: Point::new(0, 4),
+            end_point: Point::new(1, 1),
+        }]
+    );
 }
 
 // NOTE: Because it involves error recovery, this test is sensitive to parse table layout and error
