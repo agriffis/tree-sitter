@@ -813,6 +813,20 @@ fn test_parsing_extras_before_eof_with_only_immediate_tokens() {
 }
 
 #[test]
+fn test_parsing_unterminated_non_terminal_extra_at_eof() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("rust")).unwrap();
+
+    // A block comment is a non-terminal extra. A missing `*/` ends it at the end of input, and the
+    // parser is then back in the state it was in before the comment.
+    let tree = parser.parse("fn main() {}\n/*", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(source_file (function_item name: (identifier) parameters: (parameters) body: (block)) (block_comment (MISSING \"*/\")))"
+    );
+}
+
+#[test]
 fn test_parsing_after_editing_text_after_a_non_terminal_extra() {
     let mut parser = Parser::new();
     parser
@@ -2124,6 +2138,182 @@ fn test_parsing_with_external_scanner_that_uses_included_range_boundaries() {
 }
 
 #[test]
+fn test_parsing_empty_external_token_at_an_included_range_start_after_an_error() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language(
+            "external_unicode_column_alignment",
+        ))
+        .unwrap();
+
+    // The error on `x` ends at the first range end, before the excluded newline.
+    // The empty `_start_list` token at the second range start then sits at that same end.
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 2,
+                end_byte: 3,
+                start_point: Point::new(1, 0),
+                end_point: Point::new(1, 1),
+            },
+        ])
+        .unwrap();
+    let tree = parser.parse("x\n-", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(expression (ERROR (UNEXPECTED 'x')) (list (list_item)))"
+    );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 0);
+    assert_eq!(error.end_byte(), 1);
+    assert_eq!(error.start_position(), Point::new(0, 0));
+    assert_eq!(error.end_position(), Point::new(0, 1));
+    let list = tree.root_node().child(1).unwrap();
+    assert_eq!(list.start_position(), Point::new(0, 1));
+    assert_eq!(list.end_position(), Point::new(1, 1));
+}
+
+#[test]
+fn test_parsing_error_starting_at_an_included_range_start() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("json")).unwrap();
+
+    // Whitespace fills the first range and the first unrecognized character sits at the start of
+    // the second range. The error starts at that character instead of the first range end.
+    let source_code = " \n/* gap */\n@1";
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, 1),
+            },
+            Range {
+                start_byte: 12,
+                end_byte: 14,
+                start_point: Point::new(2, 0),
+                end_point: Point::new(2, 2),
+            },
+        ])
+        .unwrap();
+
+    let tree = parser.parse(source_code, None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(document (ERROR (UNEXPECTED '@')) (number))"
+    );
+    let error = tree.root_node().child(0).unwrap();
+    assert_eq!(error.start_byte(), 12);
+    assert_eq!(error.end_byte(), 13);
+    assert_eq!(error.start_position(), Point::new(2, 0));
+    assert_eq!(error.end_position(), Point::new(2, 1));
+    let number = tree.root_node().child(1).unwrap();
+    assert_eq!(number.start_byte(), 13);
+    assert_eq!(number.end_byte(), 14);
+    assert_eq!(number.start_position(), Point::new(2, 1));
+    assert_eq!(number.end_position(), Point::new(2, 2));
+}
+
+#[test]
+fn test_parsing_error_cost_ignores_excluded_ranges() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // An excluded gap of 200 lines sits inside a broken construct. Counting the excluded lines in
+    // error costs would make wrapping the construct more expensive than inserting missing tokens.
+    let part1 = "if (a";
+    let gap = "\n".repeat(200);
+    let part2 = " b) { c(); }";
+    let source_code = format!("{part1}{gap}{part2}");
+    let standalone_code = format!("{part1}{part2}");
+
+    let standalone_tree = parser.parse(&standalone_code, None).unwrap();
+
+    let range2_start = part1.len() + gap.len();
+    parser
+        .set_included_ranges(&[
+            Range {
+                start_byte: 0,
+                end_byte: part1.len(),
+                start_point: Point::new(0, 0),
+                end_point: Point::new(0, part1.len()),
+            },
+            Range {
+                start_byte: range2_start,
+                end_byte: source_code.len(),
+                start_point: Point::new(200, 0),
+                end_point: Point::new(200, part2.len()),
+            },
+        ])
+        .unwrap();
+    let ranged_tree = parser.parse(&source_code, None).unwrap();
+
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        standalone_tree.root_node().to_sexp()
+    );
+    assert_eq!(
+        ranged_tree.root_node().to_sexp(),
+        "(program (if_statement condition: (parenthesized_expression (identifier) (ERROR (identifier))) consequence: (statement_block (expression_statement (call_expression function: (identifier) arguments: (arguments))))))"
+    );
+}
+
+#[test]
+fn test_parsing_with_reused_parser_after_included_ranges_change() {
+    let mut parser = Parser::new();
+    parser.set_language(&get_language("javascript")).unwrap();
+
+    // First parse leaves the lexer at byte 3 with row 3, column 0.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 3,
+            end_byte: 7,
+            start_point: Point::new(3, 0),
+            end_point: Point::new(3, 4),
+        }])
+        .unwrap();
+    let _ = parser.parse("\n\n\nabc;", None).unwrap();
+
+    // Build an old tree on a different text where byte 3 is at row 0, column 3.
+    let mut other_parser = Parser::new();
+    other_parser
+        .set_language(&get_language("javascript"))
+        .unwrap();
+    let mut old_tree = other_parser.parse("abc + 1;", None).unwrap();
+    old_tree.edit(&InputEdit {
+        start_byte: 4,
+        old_end_byte: 7,
+        new_end_byte: 7,
+        start_position: Point::new(0, 4),
+        old_end_position: Point::new(0, 7),
+        new_end_position: Point::new(0, 7),
+    });
+
+    // Clear the included ranges and reparse with the reused parser. Reusing `abc` leaves the
+    // parser at byte 3, where the lexer must not keep row 3 from the previous parse.
+    parser.set_included_ranges(&[]).unwrap();
+    let tree = parser.parse("abc * 2;", Some(&old_tree)).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(program (expression_statement (binary_expression left: (identifier) right: (number))))"
+    );
+    let expr = tree.root_node().child(0).unwrap().child(0).unwrap();
+    let op = expr.child(1).unwrap();
+    let right = expr.child(2).unwrap();
+    assert_eq!(op.start_position(), Point::new(0, 4));
+    assert_eq!(op.end_position(), Point::new(0, 5));
+    assert_eq!(right.start_position(), Point::new(0, 6));
+    assert_eq!(right.end_position(), Point::new(0, 7));
+}
+
+#[test]
 fn test_parsing_with_a_newly_excluded_range() {
     let mut source_code = String::from("<div><span><%= something %></span></div>");
 
@@ -2523,6 +2713,31 @@ fn test_parsing_get_column_at_eof() {
         .unwrap();
 
     parser.parse("a", None).unwrap();
+}
+
+#[test]
+fn test_parsing_get_column_past_the_included_ranges() {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&get_test_fixture_language("depends_on_column"))
+        .unwrap();
+
+    // The only included range is empty and at the start of a line, so the lexer starts past the
+    // included ranges, and the scanner asks for the column there with more text after it.
+    parser
+        .set_included_ranges(&[Range {
+            start_byte: 1,
+            end_byte: 1,
+            start_point: Point::new(1, 0),
+            end_point: Point::new(1, 0),
+        }])
+        .unwrap();
+    let tree = parser.parse("\nx", None).unwrap();
+    assert_eq!(
+        tree.root_node().to_sexp(),
+        "(x_is_at (even_column) (MISSING \"x\"))"
+    );
+    assert_eq!(tree.root_node().end_byte(), 1);
 }
 
 #[test]
