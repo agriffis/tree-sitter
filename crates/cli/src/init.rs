@@ -534,7 +534,7 @@ fn generate_c_bindings(ctx: &InitContext, opts: &GenerateOpts, bindings_dir: &Pa
             |path| {
                 regenerate_if_missing(
                     path,
-                    "Could not find TREE_SITTER_CLI",
+                    "LINKER:-z,relro,-z,now",
                     CMAKELISTS_TXT_TEMPLATE,
                     ctx.language_name,
                     opts,
@@ -617,7 +617,7 @@ fn generate_python_bindings(
             |path| {
                 regenerate_if_missing(
                     path,
-                    "abi3.abi3t",
+                    "-Wl,-z,relro,-z,now",
                     SETUP_PY_TEMPLATE,
                     ctx.language_name,
                     opts,
@@ -860,7 +860,20 @@ fn update_c_makefile(path: &Path, opts: &GenerateOpts) -> Result<()> {
             "\n\n# repository",
             &format!("\nDESCRIPTION := {description}\n\n# repository"),
         );
-        write_file(path, contents)?;
+        write_file(path, &contents)?;
+    }
+    if !contents.contains("-Wl,-z,relro,-z,now") {
+        info!("Adding full RELRO linker flags to Makefile");
+        contents = contents.replace(
+            "\tLINKSHARED = -shared -Wl,-soname,lib$(LANGUAGE_NAME).$(SOEXTVER)\n",
+            concat!(
+                "\tLINKSHARED = -shared -Wl,-soname,lib$(LANGUAGE_NAME).$(SOEXTVER)\n",
+                "ifneq ($(findstring linux,$(MACHINE)),)\n",
+                "\tLINKSHARED += -Wl,-z,relro,-z,now\n",
+                "endif\n",
+            ),
+        );
+        write_file(path, &contents)?;
     }
     Ok(())
 }
