@@ -7,30 +7,40 @@
 #include "./length.h"
 #include <assert.h>
 #include <inttypes.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #define MAX_LINK_COUNT 8
 #define MAX_NODE_POOL_SIZE 50
 #define MAX_ITERATOR_COUNT 64
+#define STACK_MERGE_MAX_ZERO_WIDTH_STEPS 4
+#define STACK_MERGE_PENDING_CAPACITY 32
+#define STACK_MERGE_VISITED_CAPACITY 64
 
 typedef struct StackNode StackNode;
 
 typedef struct {
   StackNode *node;
   Subtree subtree;
-  bool is_pending;
 } StackLink;
 
 struct StackNode {
   TSStateId state;
+  uint8_t link_count;
+  uint8_t pending_links;
   Length position;
-  StackLink links[MAX_LINK_COUNT];
-  uint16_t link_count;
   uint32_t ref_count;
   uint32_t error_cost;
   uint32_t node_count;
   int32_t dynamic_precedence;
+  StackLink links[MAX_LINK_COUNT];
 };
+
+_Static_assert(MAX_LINK_COUNT <= 8, "StackNode.pending_links is an 8 bit bitmask");
+
+static inline bool stack_node_link_is_pending(const StackNode *node, uint32_t index) {
+  return (node->pending_links >> index) & 1;
+}
 
 typedef struct {
   StackNode *node;
@@ -50,9 +60,9 @@ typedef enum {
 typedef struct {
   StackNode *node;
   StackSummary *summary;
-  uint32_t node_count_at_last_error;
   Subtree last_external_token;
   Subtree lookahead_when_paused;
+  uint32_t node_count_at_last_error;
   StackStatus status;
 } StackHead;
 
@@ -149,10 +159,10 @@ static StackNode *stack_node_new(
 
   if (previous_node) {
     node->link_count = 1;
+    node->pending_links = (uint8_t)is_pending;
     node->links[0] = (StackLink) {
       .node = previous_node,
       .subtree = subtree,
-      .is_pending = is_pending,
     };
 
     node->position = previous_node->position;
@@ -172,6 +182,7 @@ static StackNode *stack_node_new(
     }
   } else {
     node->link_count = 0;
+    node->pending_links = 0;
     node->position = length_zero();
     node->error_cost = 0;
     node->node_count = 0;
@@ -213,12 +224,92 @@ static Subtree stack_node_last_external_token(const StackNode *node) {
   return NULL_SUBTREE;
 }
 
-static void stack_node_add_link(
+typedef struct {
+  StackNode *node;
+  StackNode *merged_node;
+} StackNodePair;
+
+typedef struct {
+  StackNodePair *entries;
+  uint32_t size;
+  uint32_t capacity;
+  StackNodePair inline_entries[STACK_MERGE_VISITED_CAPACITY];
+} StackNodePairSet;
+
+static inline void stack_node_pair_set_init(StackNodePairSet *self) {
+  self->entries = self->inline_entries;
+  self->size = 0;
+  self->capacity = STACK_MERGE_VISITED_CAPACITY;
+  memset(self->inline_entries, 0, sizeof(self->inline_entries));
+}
+
+static inline void stack_node_pair_set_delete(StackNodePairSet *self) {
+  if (TS_UNLIKELY(self->entries != self->inline_entries)) ts_free(self->entries);
+}
+
+// Combine both node pointers and avalanche with the SplitMix64 finalizer.
+static inline uint32_t stack_node_pair__hash(StackNodePair pair) {
+  uintptr_t a = (uintptr_t)pair.node >> 3;
+  uintptr_t b = (uintptr_t)pair.merged_node >> 3;
+  uint64_t h = ((uint64_t)a * 0x9e3779b97f4a7c15ULL) ^
+               ((uint64_t)b * 0xbf58476d1ce4e5b9ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return (uint32_t)h;
+}
+
+static bool stack_node_pair_set_insert(
+  StackNodePairSet *self,
+  StackNodePair pair
+) {
+  uint32_t mask = self->capacity - 1;
+  uint32_t slot = stack_node_pair__hash(pair) & mask;
+  while (self->entries[slot].node) {
+    if (
+      self->entries[slot].node == pair.node &&
+      self->entries[slot].merged_node == pair.merged_node
+    ) {
+      return false;
+    }
+    slot = (slot + 1) & mask;
+  }
+
+  self->entries[slot] = pair;
+  self->size++;
+  if (self->size * 2 >= self->capacity) {
+    uint32_t new_capacity = self->capacity * 2;
+    StackNodePair *new_entries = ts_calloc(new_capacity, sizeof(StackNodePair));
+    uint32_t new_mask = new_capacity - 1;
+    for (uint32_t i = 0; i < self->capacity; i++) {
+      StackNodePair entry = self->entries[i];
+      if (!entry.node) continue;
+      uint32_t new_slot = stack_node_pair__hash(entry) & new_mask;
+      while (new_entries[new_slot].node) {
+        new_slot = (new_slot + 1) & new_mask;
+      }
+      new_entries[new_slot] = entry;
+    }
+    if (self->entries != self->inline_entries) ts_free(self->entries);
+    self->entries = new_entries;
+    self->capacity = new_capacity;
+  }
+
+  return true;
+}
+
+// Add `link` to `self`. If `self` already has an equivalent link to a distinct, mergeable
+// predecessor node, update `self->dynamic_precedence` and return that existing predecessor so
+// the caller can merge `link.node` into it. Otherwise return `NULL`.
+static StackNode *stack_node_add_link(
   StackNode *self,
   StackLink link,
+  bool is_pending,
   SubtreePool *subtree_pool
 ) {
-  if (link.node == self) return;
+  if (link.node == self) return NULL;
 
   for (uint32_t i = 0; i < self->link_count; i++) {
     StackLink *existing_link = &self->links[i];
@@ -238,13 +329,13 @@ static void stack_node_add_link(
           self->dynamic_precedence =
             link.node->dynamic_precedence + ts_subtree_dynamic_precedence(link.subtree);
         }
-        return;
+        return NULL;
       }
 
-      // If the previous nodes are mergeable, merge them recursively. Like stack versions, they 
-      // must have the same external scanner state. This only needs checking when a link's subtree
-      // contains an external token, because this node and the node `link` belongs to already have
-      // the same scanner state.
+      // If the previous nodes are mergeable, return the existing predecessor so the caller can
+      // merge `link.node` into it. Like stack versions, they must have the same external scanner
+      // state. This only needs checking when a link's subtree contains an external token, because
+      // this node and the node `link` belongs to already have the same scanner state.
       if (
         existing_link->node->state == link.node->state &&
         existing_link->node->position.bytes == link.node->position.bytes &&
@@ -260,9 +351,6 @@ static void stack_node_add_link(
           )
         )
       ) {
-        for (uint32_t j = 0; j < link.node->link_count; j++) {
-          stack_node_add_link(existing_link->node, link.node->links[j], subtree_pool);
-        }
         int32_t dynamic_precedence = link.node->dynamic_precedence;
         if (link.subtree.ptr) {
           dynamic_precedence += ts_subtree_dynamic_precedence(link.subtree);
@@ -270,16 +358,17 @@ static void stack_node_add_link(
         if (dynamic_precedence > self->dynamic_precedence) {
           self->dynamic_precedence = dynamic_precedence;
         }
-        return;
+        return existing_link->node;
       }
     }
   }
 
-  if (self->link_count == MAX_LINK_COUNT) return;
+  if (self->link_count == MAX_LINK_COUNT) return NULL;
 
   stack_node_retain(link.node);
   uint32_t node_count = link.node->node_count;
   int32_t dynamic_precedence = link.node->dynamic_precedence;
+  if (is_pending) self->pending_links |= (uint8_t)(1u << self->link_count);
   self->links[self->link_count++] = link;
 
   if (link.subtree.ptr) {
@@ -290,6 +379,116 @@ static void stack_node_add_link(
 
   if (node_count > self->node_count) self->node_count = node_count;
   if (dynamic_precedence > self->dynamic_precedence) self->dynamic_precedence = dynamic_precedence;
+  return NULL;
+}
+
+// Iterative DFS merge with visited-pair deduplication, used only when a merge branches into
+// multiple distinct predecessor pairs or follows a run of zero-width links.
+static TS_COLD void stack_merge_nodes_branching(
+  StackNodePair initial_pair,
+  StackNodePair first_child,
+  const StackNodePair *extra_children,
+  uint32_t extra_child_count,
+  SubtreePool *subtree_pool
+) {
+  StackNodePair pending_buf[STACK_MERGE_PENDING_CAPACITY] TS_UNINITIALIZED;
+  Array(StackNodePair) pending = {pending_buf, 0, STACK_MERGE_PENDING_CAPACITY};
+
+  StackNodePairSet visited TS_UNINITIALIZED;
+  stack_node_pair_set_init(&visited);
+
+  // `initial_pair` has already had its links processed by the caller.
+  stack_node_pair_set_insert(&visited, initial_pair);
+
+  ts_assert(extra_child_count < MAX_LINK_COUNT);
+  for (uint32_t i = extra_child_count; i > 0; i--) {
+    pending.contents[pending.size++] = extra_children[i - 1];
+  }
+  pending.contents[pending.size++] = first_child;
+
+  while (pending.size > 0) {
+    StackNodePair pair = array_pop(&pending);
+    if (!stack_node_pair_set_insert(&visited, pair)) continue;
+
+    StackNodePair children[MAX_LINK_COUNT] TS_UNINITIALIZED;
+    uint32_t child_count = 0;
+    for (uint32_t i = 0; i < pair.merged_node->link_count; i++) {
+      StackLink link = pair.merged_node->links[i];
+      bool link_is_pending = stack_node_link_is_pending(pair.merged_node, i);
+      StackNode *target = stack_node_add_link(pair.node, link, link_is_pending, subtree_pool);
+      if (target) {
+        children[child_count++] = (StackNodePair) {target, link.node};
+      }
+    }
+
+    if (child_count > 0) {
+      if (pending.size + child_count > pending.capacity) {
+        uint32_t new_capacity = pending.capacity * 2;
+        if (pending.contents == pending_buf) {
+          pending.contents = ts_malloc(new_capacity * sizeof(StackNodePair));
+          memcpy(pending.contents, pending_buf, pending.size * sizeof(StackNodePair));
+        } else {
+          pending.contents = ts_realloc(pending.contents, new_capacity * sizeof(StackNodePair));
+        }
+        pending.capacity = new_capacity;
+      }
+      for (uint32_t i = child_count; i > 0; i--) {
+        pending.contents[pending.size++] = children[i - 1];
+      }
+    }
+  }
+
+  if (pending.contents != pending_buf) array_delete(&pending);
+  stack_node_pair_set_delete(&visited);
+}
+
+static void stack_merge_nodes(
+  StackNode *node,
+  StackNode *merged_node,
+  SubtreePool *subtree_pool
+) {
+  uint32_t zero_width_steps = 0;
+
+  for (;;) {
+    StackNodePair next_pair = {NULL, NULL};
+    StackNodePair extra_pairs[MAX_LINK_COUNT - 1] TS_UNINITIALIZED;
+    uint32_t extra_pair_count = 0;
+
+    for (uint32_t i = 0; i < merged_node->link_count; i++) {
+      StackLink link = merged_node->links[i];
+      bool link_is_pending = stack_node_link_is_pending(merged_node, i);
+      StackNode *target = stack_node_add_link(node, link, link_is_pending, subtree_pool);
+      if (!target) continue;
+
+      if (!next_pair.node) {
+        next_pair = (StackNodePair) {target, link.node};
+      } else if (target != next_pair.node || link.node != next_pair.merged_node) {
+        extra_pairs[extra_pair_count++] = (StackNodePair) {target, link.node};
+      }
+    }
+
+    if (!next_pair.node) return;
+
+    if (next_pair.node->position.bytes >= node->position.bytes) {
+      zero_width_steps++;
+    } else {
+      zero_width_steps = 0;
+    }
+
+    if (TS_UNLIKELY(extra_pair_count > 0 || zero_width_steps > STACK_MERGE_MAX_ZERO_WIDTH_STEPS)) {
+      stack_merge_nodes_branching(
+        (StackNodePair) {node, merged_node},
+        next_pair,
+        extra_pairs,
+        extra_pair_count,
+        subtree_pool
+      );
+      return;
+    }
+
+    node = next_pair.node;
+    merged_node = next_pair.merged_node;
+  }
 }
 
 static void stack_head_delete(
@@ -410,18 +609,19 @@ static StackSliceArray stack__iter(
 
       for (uint32_t j = 1; j <= node->link_count; j++) {
         StackIterator *next_iterator;
-        StackLink link;
+        uint32_t link_index;
         if (j == node->link_count) {
-          link = node->links[0];
+          link_index = 0;
           next_iterator = array_get(&self->iterators, i);
         } else {
           if (self->iterators.size >= MAX_ITERATOR_COUNT) continue;
-          link = node->links[j];
+          link_index = j;
           StackIterator current_iterator = *array_get(&self->iterators, i);
           array_push(&self->iterators, current_iterator);
           next_iterator = array_back(&self->iterators);
           ts_subtree_array_copy(next_iterator->subtrees, &next_iterator->subtrees);
         }
+        StackLink link = node->links[link_index];
 
         next_iterator->node = link.node;
         if (link.subtree.ptr) {
@@ -432,7 +632,7 @@ static StackSliceArray stack__iter(
 
           if (!ts_subtree_extra(link.subtree)) {
             next_iterator->subtree_count++;
-            if (!link.is_pending) {
+            if (!stack_node_link_is_pending(node, link_index)) {
               next_iterator->is_pending = false;
             }
           }
@@ -798,8 +998,8 @@ bool ts_stack_merge(Stack *self, StackVersion version1, StackVersion version2) {
   if (!ts_stack_can_merge(self, version1, version2)) return false;
   StackHead *head1 = array_get(&self->heads, version1);
   StackHead *head2 = array_get(&self->heads, version2);
-  for (uint32_t i = 0; i < head2->node->link_count; i++) {
-    stack_node_add_link(head1->node, head2->node->links[i], self->subtree_pool);
+  if (head1->node != head2->node) {
+    stack_merge_nodes(head1->node, head2->node, self->subtree_pool);
   }
   if (head1->node->state == ERROR_STATE) {
     head1->node_count_at_last_error = head1->node->node_count;
@@ -956,7 +1156,7 @@ bool ts_stack_print_dot_graph(Stack *self, const TSLanguage *language, FILE *f) 
       for (uint32_t j = 0; j < node->link_count; j++) {
         StackLink link = node->links[j];
         fprintf(f, "node_%p -> node_%p [", (void *)node, (void *)link.node);
-        if (link.is_pending) fprintf(f, "style=dashed ");
+        if (stack_node_link_is_pending(node, j)) fprintf(f, "style=dashed ");
         if (link.subtree.ptr && ts_subtree_extra(link.subtree)) fprintf(f, "fontcolor=gray ");
 
         if (!link.subtree.ptr) {
